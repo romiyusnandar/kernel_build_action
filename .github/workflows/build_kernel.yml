@@ -4,64 +4,153 @@ on:
   workflow_dispatch:
     inputs:
       device:
-          description: 'device codename (e.g topaz/tissot)'
-          required: true
+        description: 'Target device config (devices/<name>.conf)'
+        type: choice
+        required: true
+        options:
+          - sweet
+          - tissot
+          - tissot-mainline
+          - topaz
       repo:
-          description: 'Kernel source link (dont include . git at the end)'
-          required: true
+        description: 'Kernel source repo URL (optional for GKI manifest devices)'
+        type: string
+        required: false
+        default: ''
       branch:
-          description: 'Kernel source branch'
-          required: true
-      token:
-          description: 'Telegram bot token'
-          required: false
-      chat_id:
-          description: 'Telegram chat id'
-          required: false
+        description: 'Kernel source branch'
+        type: string
+        required: false
+        default: 'main'
+      status:
+        description: 'Build status tag'
+        type: choice
+        required: false
+        default: 'STABLE'
+        options:
+          - STABLE
+          - BETA
+          - TEST
+      enable_ksu:
+        description: 'Enable KernelSU (runs ./update_ksu.sh if present)'
+        type: boolean
+        default: false
+      use_ccache:
+        description: 'Enable ccache for faster incremental builds'
+        type: boolean
+        default: true
+      sign_zip:
+        description: 'Sign flashable zip with zipsigner'
+        type: boolean
+        default: false
+      send_telegram:
+        description: 'Send notifications & flashable zip to Telegram'
+        type: boolean
+        default: true
+      upload_artifact:
+        description: 'Upload flashable zip to GitHub Actions Artifacts'
+        type: boolean
+        default: true
 
+concurrency:
+  group: kernel-build-${{ inputs.device }}-${{ inputs.branch }}
+  cancel-in-progress: true
 
 env:
   TZ: Asia/Jakarta
-  DEVICE: ${{ github.event.inputs.device }}
-  REPO: ${{ github.event.inputs.repo }}
-  BRANCH: ${{ github.event.inputs.branch }}
-  GKI: ${{ github.event.inputs.gki }}
-  token: ${{ github.event.inputs.token }}
-  chat_id: ${{ github.event.inputs.chat_id }}
 
 jobs:
-  kernel-build:
-    runs-on: ubuntu-22.04
+  build:
+    name: Build (${{ inputs.device }})
+    runs-on: ubuntu-24.04
 
     steps:
-      - name: Initializing environment
-        run: |
-          git config --global user.name "sirnewbies"
-          git config --global user.email "yusromi04@gmail.com"
-          df -h
-          ld --version
-          gcc -v
-          ar --version
-          sudo apt update
-          sudo apt install -y bc bison build-essential ccache curl flex glibc-source g++-multilib gcc-multilib binutils-aarch64-linux-gnu git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev libwxgtk3.0-gtk3-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python2 tmate ssh neofetch
-          neofetch
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Compiling
+      - name: Load device metadata
+        id: meta
         run: |
-          if [ "${DEVICE}" = "tissot" ]; then
-            wget https://raw.githubusercontent.com/sirnewbies/kernel_build_action/main/scripts/tissot_build_script.sh
-            bash tissot_build_script.sh
-          elif [ "${DEVICE}" = "tissot-mainline" ]; then
-            wget https://raw.githubusercontent.com/sirnewbies/kernel_build_action/main/scripts/tissot-mainline_build_script.sh
-            bash tissot-mainline_build_script.sh
-          elif [ "${DEVICE}" = "topaz" ]; then 
-            wget https://raw.githubusercontent.com/sirnewbies/kernel_build_action/main/scripts/topaz_build_script.sh
-            bash topaz_build_script.sh
-          elif [ "${DEVICE}" = "sweet" ]; then
-            wget https://raw.githubusercontent.com/sirnewbies/kernel_build_action/main/scripts/sweet_build_script.sh
-            bash sweet_build_script.sh
-          else
-            echo "Device not supported yet"
+          source "devices/${{ inputs.device }}.conf"
+          echo "toolchain_name=${TOOLCHAIN_NAME:-none}" >> "$GITHUB_OUTPUT"
+          echo "toolchain_type=${TOOLCHAIN_TYPE:-none}" >> "$GITHUB_OUTPUT"
+          echo "toolchain_url=${TOOLCHAIN_URL:-}" >> "$GITHUB_OUTPUT"
+          echo "toolchain_branch=${TOOLCHAIN_BRANCH:-}" >> "$GITHUB_OUTPUT"
+
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          PACKAGES="bc bison build-essential ccache cpio curl flex git libelf-dev libssl-dev lld lz4 python3 rsync unzip zip zstd binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi"
+          if [ "${{ inputs.sign_zip }}" = "true" ]; then
+            PACKAGES="$PACKAGES openjdk-17-jre-headless"
           fi
+          sudo apt-get install -y --no-install-recommends $PACKAGES
 
+      - name: Cache Clang toolchain
+        if: steps.meta.outputs.toolchain_type != 'none'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/toolchain
+          key: toolchain-${{ runner.os }}-${{ steps.meta.outputs.toolchain_name }}
 
+      - name: Setup Clang toolchain
+        if: steps.meta.outputs.toolchain_type != 'none'
+        env:
+          TOOLCHAIN_TYPE: ${{ steps.meta.outputs.toolchain_type }}
+          TOOLCHAIN_URL: ${{ steps.meta.outputs.toolchain_url }}
+          TOOLCHAIN_BRANCH: ${{ steps.meta.outputs.toolchain_branch }}
+          TOOLCHAIN_DIR: ${{ runner.temp }}/toolchain
+        run: bash scripts/setup_toolchain.sh
+
+      - name: Cache ccache
+        if: inputs.use_ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ inputs.device }}-${{ inputs.branch }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ inputs.device }}-${{ inputs.branch }}-
+            ccache-${{ inputs.device }}-
+
+      - name: Configure git identity
+        run: |
+          git config --global user.name "${GITHUB_ACTOR}"
+          git config --global user.email "${GITHUB_ACTOR}@users.noreply.github.com"
+
+      - name: Compile & package kernel
+        env:
+          DEVICE: ${{ inputs.device }}
+          REPO: ${{ inputs.repo }}
+          BRANCH: ${{ inputs.branch }}
+          STATUS: ${{ inputs.status }}
+          ENABLE_KSU: ${{ inputs.enable_ksu }}
+          USE_CCACHE: ${{ inputs.use_ccache }}
+          SIGN_ZIP: ${{ inputs.sign_zip }}
+          SEND_TELEGRAM: ${{ inputs.send_telegram }}
+          TOOLCHAIN_DIR: ${{ runner.temp }}/toolchain
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: bash scripts/build.sh
+
+      - name: Upload flashable zip artifact
+        if: success() && inputs.upload_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ inputs.device }}-${{ github.run_number }}
+          path: output/*.zip
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ inputs.device }}-${{ github.run_number }}
+          path: output/build.log
+          retention-days: 3
+          if-no-files-found: ignore

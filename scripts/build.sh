@@ -60,32 +60,54 @@ if [[ -n "${GITHUB_SERVER_URL:-}" && -n "${GITHUB_REPOSITORY:-}" && -n "${GITHUB
     RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 fi
 
-# Error handler: notify Telegram & upload build log if build fails
+TG_STATUS_MSG_ID=""
+COMPILE_START_TIME="${START_TIME}"
+COMMIT_HASH=""
+COMMIT_MSG=""
+ACTUAL_BRANCH="${BRANCH}"
+KBUILD_COMPILER_STRING="${KBUILD_COMPILER_STRING:-}"
+
+format_duration() {
+    local total_secs="$1"
+    printf '%02d:%02d' $((total_secs / 60)) $((total_secs % 60))
+}
+
+# Error handler: edit Telegram status & upload error.log if build fails
 on_error() {
     local exit_code=$?
-    local end_time diff mins secs
+    local end_time diff duration
     end_time="$(date +%s)"
-    diff=$((end_time - START_TIME))
-    mins=$((diff / 60))
-    secs=$((diff % 60))
+    diff=$((end_time - COMPILE_START_TIME))
+    duration="$(format_duration "${diff}")"
 
-    echo "[Error] Build failed with exit code ${exit_code} after ${mins}m ${secs}s."
+    echo "[Error] Build failed with exit code ${exit_code} after ${duration}."
 
     local msg
-    msg="❌ <b>Kernel Build Failed</b>
+    msg="❌ <b>Build Failed (${duration})</b>
 • <b>Device:</b> <code>$(tg_escape_html "${DEVICE_NAME} (${CODENAME})")</code>
-• <b>Branch:</b> <code>$(tg_escape_html "${BRANCH}")</code>
-• <b>Duration:</b> <code>${mins}m ${secs}s</code>"
+• <b>Branch:</b> <code>$(tg_escape_html "${ACTUAL_BRANCH:-${BRANCH}}")</code>"
+
+    if [[ -n "${COMMIT_HASH}" ]]; then
+        msg="${msg}
+• <b>Commit:</b> <code>$(tg_escape_html "${COMMIT_HASH}")</code>"
+    fi
+
+    if [[ -n "${KBUILD_COMPILER_STRING}" ]]; then
+        msg="${msg}
+• <b>Compiler:</b> <code>$(tg_escape_html "${KBUILD_COMPILER_STRING}")</code>"
+    fi
 
     if [[ -n "${RUN_URL}" ]]; then
         msg="${msg}
 • <b>Workflow:</b> <a href=\"${RUN_URL}\">View Logs</a>"
     fi
 
+    tg_edit_msg "${TG_STATUS_MSG_ID}" "${msg}"
+
     if [[ -s "${BUILD_LOG}" ]]; then
-        tg_send_doc "${BUILD_LOG}" "${msg}"
-    else
-        tg_send_msg "${msg}"
+        local err_log="${OUTPUT_DIR}/error.log"
+        cp -f "${BUILD_LOG}" "${err_log}"
+        tg_send_doc "${err_log}" "❌ <b>Error log</b> for <code>$(tg_escape_html "${DEVICE_NAME} (${CODENAME})")</code> (<code>${duration}</code>)" "${TG_STATUS_MSG_ID}"
     fi
 
     exit "${exit_code}"
@@ -176,11 +198,15 @@ detect_compiler() {
 }
 
 send_start_notification() {
+    COMPILE_START_TIME="$(date +%s)"
+
     local commit_line="<code>$(tg_escape_html "${COMMIT_HASH}")</code>"
     if [[ -n "${REPO}" && "${COMMIT_HASH}" != "unknown" ]]; then
         local clean_repo="${REPO%.git}"
         commit_line="<a href=\"${clean_repo}/commit/${COMMIT_HASH}\">${COMMIT_HASH}</a>"
     fi
+
+    COMMIT_LINK_HTML="${commit_line}"
 
     local msg
     msg="🔨 <b>Kernel Build Started</b>
@@ -197,6 +223,7 @@ send_start_notification() {
     fi
 
     tg_send_msg "${msg}"
+    TG_STATUS_MSG_ID="${TG_LAST_MSG_ID}"
 }
 
 apply_ksu_if_enabled() {
@@ -345,11 +372,10 @@ package_anykernel() {
 }
 
 send_success_notification() {
-    local end_time diff mins secs md5 sha256 size_mb ccache_info=""
+    local end_time diff duration md5 sha256 size_mb ccache_info=""
     end_time="$(date +%s)"
-    diff=$((end_time - START_TIME))
-    mins=$((diff / 60))
-    secs=$((diff % 60))
+    diff=$((end_time - COMPILE_START_TIME))
+    duration="$(format_duration "${diff}")"
 
     md5="$(md5sum "${FINAL_ZIP}" | awk '{print $1}')"
     sha256="$(sha256sum "${FINAL_ZIP}" | awk '{print $1}')"
@@ -366,17 +392,33 @@ send_success_notification() {
         fi
     fi
 
-    local caption
-    caption="✅ <b>Kernel Build Succeeded</b>
+    # Edit initial "Build Started" message into "Finished Build"
+    local status_msg
+    status_msg="✅ <b>Finished Build in ${duration}</b>
 • <b>Device:</b> <code>$(tg_escape_html "${DEVICE_NAME} (${CODENAME})")</code>
 • <b>Kernel:</b> <code>$(tg_escape_html "${KERNEL_VERSION}")</code>
-• <b>Branch:</b> <code>$(tg_escape_html "${ACTUAL_BRANCH}")</code> (<code>${COMMIT_HASH}</code>)
+• <b>Branch:</b> <code>$(tg_escape_html "${ACTUAL_BRANCH}")</code>
+• <b>Commit:</b> ${COMMIT_LINK_HTML:-<code>${COMMIT_HASH}</code>} — <i>$(tg_escape_html "${COMMIT_MSG}")</i>
 • <b>Compiler:</b> <code>$(tg_escape_html "${KBUILD_COMPILER_STRING}")</code>
-• <b>Duration:</b> <code>${mins}m ${secs}s</code> | <b>Size:</b> <code>${size_mb}</code>${ccache_info}
+• <b>Status:</b> <code>$(tg_escape_html "${STATUS}")</code>
+• <b>KernelSU:</b> <code>${ENABLE_KSU}</code>${ccache_info}"
+
+    if [[ -n "${RUN_URL}" ]]; then
+        status_msg="${status_msg}
+• <b>Workflow:</b> <a href=\"${RUN_URL}\">View Run</a>"
+    fi
+
+    tg_edit_msg "${TG_STATUS_MSG_ID}" "${status_msg}"
+
+    # Upload compiled kernel zip replying to the status message
+    local caption
+    caption="📦 <b>$(tg_escape_html "$(basename "${FINAL_ZIP}")")</b>
+• <b>Device:</b> <code>$(tg_escape_html "${DEVICE_NAME} (${CODENAME})")</code>
+• <b>Duration:</b> <code>${duration}</code> | <b>Size:</b> <code>${size_mb}</code>
 • <b>MD5:</b> <code>${md5}</code>
 • <b>SHA256:</b> <code>${sha256:0:16}...</code>"
 
-    tg_send_doc "${FINAL_ZIP}" "${caption}"
+    tg_send_doc "${FINAL_ZIP}" "${caption}" "${TG_STATUS_MSG_ID}"
 }
 
 main() {

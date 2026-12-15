@@ -8,20 +8,21 @@ on:
         type: choice
         required: true
         options:
+          - alioth
           - sweet
           - tissot
           - tissot-mainline
           - topaz
       repo:
-        description: 'Kernel source repo URL (optional for GKI manifest devices)'
+        description: 'Kernel source repo URL (optional if device config sets a default)'
         type: string
         required: false
         default: ''
       branch:
-        description: 'Kernel source branch'
+        description: 'Kernel source branch (optional if device config sets a default)'
         type: string
         required: false
-        default: 'main'
+        default: ''
       status:
         description: 'Build status tag'
         type: choice
@@ -53,7 +54,7 @@ on:
         default: true
 
 concurrency:
-  group: kernel-build-${{ inputs.device }}-${{ inputs.branch }}
+  group: kernel-build-${{ inputs.device }}-${{ inputs.branch || 'default' }}
   cancel-in-progress: true
 
 env:
@@ -112,9 +113,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.ccache
-          key: ccache-${{ inputs.device }}-${{ inputs.branch }}-${{ github.run_id }}
+          key: ccache-${{ inputs.device }}-${{ inputs.branch || 'default' }}-${{ github.run_id }}
           restore-keys: |
-            ccache-${{ inputs.device }}-${{ inputs.branch }}-
+            ccache-${{ inputs.device }}-${{ inputs.branch || 'default' }}-
             ccache-${{ inputs.device }}-
 
       - name: Configure git identity

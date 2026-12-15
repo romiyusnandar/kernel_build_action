@@ -13,7 +13,7 @@ source "${SCRIPT_DIR}/telegram.sh"
 # Runtime inputs & defaults
 DEVICE="${DEVICE:?DEVICE env var is required}"
 REPO="${REPO:-}"
-BRANCH="${BRANCH:-main}"
+BRANCH="${BRANCH:-}"
 STATUS="${STATUS:-STABLE}"
 ENABLE_KSU="${ENABLE_KSU:-false}"
 USE_CCACHE="${USE_CCACHE:-true}"
@@ -38,6 +38,10 @@ source "${CONFIG_FILE}"
 # Apply defaults from device config (allow workflow env override)
 BUILD_TYPE="${BUILD_TYPE:-kbuild}"
 ARCH="${ARCH:-arm64}"
+REPO="${REPO:-${DEFAULT_REPO:-}}"
+if [[ -z "${BRANCH}" ]]; then
+    BRANCH="${DEFAULT_BRANCH:-main}"
+fi
 DEVICE_NAME="${DEVICE_NAME:-${DEVICE}}"
 CODENAME="${CODENAME:-${DEVICE}}"
 ZIP_PREFIX="${ZIP_PREFIX:-Kernel}"
@@ -111,8 +115,12 @@ setup_source_kbuild() {
 
     KERNEL_DIR="${WORK_DIR}/kernel"
     rm -rf "${KERNEL_DIR}"
+    local clone_args=(clone --depth=1 --single-branch -b "${BRANCH}")
+    if [[ "${GIT_SUBMODULES:-false}" == "true" ]]; then
+        clone_args+=(--recurse-submodules --shallow-submodules)
+    fi
     echo "[Source] Shallow cloning ${REPO} (branch: ${BRANCH})..."
-    git clone --depth=1 --single-branch -b "${BRANCH}" "${REPO}" "${KERNEL_DIR}"
+    git "${clone_args[@]}" "${REPO}" "${KERNEL_DIR}"
     cd "${KERNEL_DIR}"
 
     COMMIT_HASH="$(git rev-parse --short HEAD)"
@@ -226,7 +234,7 @@ compile_kbuild() {
     local extra_flags=(${MAKE_FLAGS:-LLVM=1})
 
     echo "[Build] Applying defconfig: ${defconfig_args[*]}"
-    make O=out ARCH="${ARCH}" "${defconfig_args[@]}" 2>&1 | tee "${BUILD_LOG}"
+    make O=out ARCH="${ARCH}" CC="${cc_cmd}" "${extra_flags[@]}" "${defconfig_args[@]}" 2>&1 | tee "${BUILD_LOG}"
 
     echo "[Build] Compiling kernel with -j${PROCS}..."
     make -j"${PROCS}" \
@@ -262,20 +270,54 @@ package_anykernel() {
     # Verify all expected boot images exist
     local img
     for img in "${BOOT_IMAGES[@]}"; do
-        if [[ ! -f "${img}" ]]; then
-            echo "[Error] Expected boot image missing: ${img}" >&2
+        if [[ ! -f "${img%%:*}" ]]; then
+            echo "[Error] Expected boot image missing: ${img%%:*}" >&2
             return 1
         fi
     done
 
     local ak_dir="${WORK_DIR}/AnyKernel3"
     rm -rf "${ak_dir}"
-    echo "[Package] Cloning AnyKernel3 (${ANYKERNEL_REPO} -b ${ANYKERNEL_BRANCH})..."
-    git clone --depth=1 --single-branch -b "${ANYKERNEL_BRANCH}" "${ANYKERNEL_REPO}" "${ak_dir}"
+    local ak_args=(clone --depth=1 --single-branch)
+    if [[ -n "${ANYKERNEL_BRANCH:-}" ]]; then
+        ak_args+=(-b "${ANYKERNEL_BRANCH}")
+    fi
+    echo "[Package] Cloning AnyKernel3 (${ANYKERNEL_REPO}${ANYKERNEL_BRANCH:+ -b ${ANYKERNEL_BRANCH}})..."
+    git "${ak_args[@]}" "${ANYKERNEL_REPO}" "${ak_dir}"
+
+    if [[ -n "${ANYKERNEL_CLEAN_DIRS[*]:-}" ]]; then
+        local clean_dir
+        for clean_dir in "${ANYKERNEL_CLEAN_DIRS[@]}"; do
+            rm -rf "${ak_dir:?}/${clean_dir}"
+        done
+    fi
+
+    if [[ -n "${ANYKERNEL_SCRIPT:-}" ]]; then
+        cp -f "${ROOT_DIR}/${ANYKERNEL_SCRIPT}" "${ak_dir}/anykernel.sh"
+    fi
 
     for img in "${BOOT_IMAGES[@]}"; do
-        cp -f "${img}" "${ak_dir}/"
+        if [[ "${img}" == *:* ]]; then
+            cp -f "${img%%:*}" "${ak_dir}/${img#*:}"
+        else
+            cp -f "${img}" "${ak_dir}/"
+        fi
     done
+
+    if [[ -n "${OPTIONAL_BOOT_IMAGES[*]:-}" ]]; then
+        local opt_img src_path dst_name
+        for opt_img in "${OPTIONAL_BOOT_IMAGES[@]}"; do
+            src_path="${opt_img%%:*}"
+            dst_name="${opt_img#*:}"
+            if [[ -f "${src_path}" ]]; then
+                if [[ "${opt_img}" == *:* ]]; then
+                    cp -f "${src_path}" "${ak_dir}/${dst_name}"
+                else
+                    cp -f "${src_path}" "${ak_dir}/"
+                fi
+            fi
+        done
+    fi
 
     local safe_branch="${ACTUAL_BRANCH//\//-}"
     local zip_name="${ZIP_PREFIX}-${CODENAME}-${safe_branch}-${DATE}.zip"
